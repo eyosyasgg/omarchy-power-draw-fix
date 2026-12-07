@@ -32,34 +32,37 @@ Most Linux guides tell you to either blacklist `nvidia` modules or delete the PC
 
 ---
 
-## Quick Start (Automated Setup Script)
+## Linux 7.3 RTD3 Regression
 
-Clone this repository and run the setup script as your normal user:
-
-```bash
-git clone [https://github.com/](https://github.com/)<your-username>/<your-repo>.git
-cd <your-repo>
-chmod +x setup-nvidia-0w.sh
-./setup-nvidia-0w.sh apply
-```
-
-Then reboot (`sudo reboot`) and verify your GPU is in `D3cold`:
+Check the running kernel, loaded driver version, and RTD3 state. The PCI address below is for the HP Victus in this guide.
 
 ```bash
-./setup-nvidia-0w.sh watch
+uname -r
+cat /sys/module/nvidia/version
+cat /proc/driver/nvidia/gpus/0000:01:00.0/power
 ```
 
-### Script Commands
-* `./setup-nvidia-0w.sh apply` — Installs the `udev` rule, verifies `RTD3` kernel options, appends the fail-safe Lua block to `~/.config/hypr/hyprland.lua`, and checks for wake pollers.
-* `./setup-nvidia-0w.sh status` — Displays current `D0`/`D3cold` states, open file handles on `/dev/nvidia*`, guard status, and live battery draw.
-* `./setup-nvidia-0w.sh watch` — Samples PCIe power states and battery wattage every 2 seconds for 12 seconds without waking the GPU.
-* `./setup-nvidia-0w.sh revert` — Removes all rules and Lua overrides and restores default hybrid behavior.
+Linux 7.3 starts kernel threads with an empty `nullfs` root. In affected NVIDIA drivers, the boot-time PCI probe cannot read the GPU's sysfs configuration file from that root. A GPU that previously reported `Enabled (fine-grained)` can then report `Not supported` or `Disabled by default` and stay in `D0` even with `power/control=auto`. A rebind initiated from a shell probes the device in a context where sysfs is visible. [NVIDIA issue #1507](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1507) · [NVIDIA PR #1512](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1512)
+
+NVIDIA shipped the permanent fix in [620.85.02](https://github.com/NVIDIA/open-gpu-kernel-modules/releases/tag/620.85.02). When Omarchy offers a matching `linux-omarchy-nvidia-open` and `nvidia-utils` update containing the fix, run `omarchy update`, reboot, and check the loaded driver and RTD3 status again. Keep the runtime PM udev rule below so both the GPU and HDMI audio can suspend.
+
+### Temporary recovery on an affected boot
+
+Use this only if RTD3 worked on this hardware before the regression and your loaded driver still reports an affected status. Save your work, log out of the graphical session, and run from a text console with GPU workloads closed. The script temporarily unloads NVIDIA's DRM, modesetting, and CUDA modules, which disconnects displays driven by the NVIDIA GPU. A driver deadlock during unbind has been reported, so run this interactively. [Unbind report](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1507)
+
+```bash
+git clone https://github.com/eyosyasgg/omarchy-power-draw-fix.git
+cd omarchy-power-draw-fix
+sudo ./recover-nvidia-rtd3.sh 0000:01:00.0
+```
+
+The script stops `nvidia-powerd` if active, checks for open NVIDIA device handles, and rebinds the GPU. It restores the previously loaded modules and writes `auto` to the GPU and its NVIDIA HDMI audio function. Successful recovery reports `Enabled (fine-grained)` and `D3cold (suspended)` on the Victus. After RTD3 is enabled, the script leaves `nvidia-powerd` stopped for that boot. Restart it with `sudo systemctl start nvidia-powerd` when you need Dynamic Boost.
+
+This recovery applies to the current boot. On a fixed driver, RTD3 should initialize during boot with the setup below.
 
 ---
 
 ## Manual Step-by-Step Guide
-
-If you prefer to configure every file manually instead of running the script, follow the steps below.
 
 ### Step 1: Verify Kernel Parameters for Fine-Grained RTD3
 
@@ -96,10 +99,10 @@ sudo udevadm control --reload
 sudo udevadm trigger --action=change --subsystem-match=pci --attr-match=vendor=0x10de
 ```
 
-Verify `control` switched from `on` to `auto`:
+Verify that both PCI functions have runtime PM enabled:
 ```bash
-cat /sys/bus/pci/devices/0000:01:00.0/power/control
-# Expected output: auto
+cat /sys/bus/pci/devices/0000:01:00.{0,1}/power/control
+# Expected output: auto on both lines
 ```
 
 ---
