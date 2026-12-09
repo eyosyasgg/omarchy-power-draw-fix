@@ -44,19 +44,21 @@ cat /proc/driver/nvidia/gpus/0000:01:00.0/power
 
 Linux 7.3 starts kernel threads with an empty `nullfs` root. In affected NVIDIA drivers, the boot-time PCI probe cannot read the GPU's sysfs configuration file from that root. A GPU that previously reported `Enabled (fine-grained)` can then report `Not supported` or `Disabled by default` and stay in `D0` even with `power/control=auto`. A rebind initiated from a shell probes the device in a context where sysfs is visible. [NVIDIA issue #1507](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1507) · [NVIDIA PR #1512](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1512)
 
-NVIDIA shipped the permanent fix in [620.85.02](https://github.com/NVIDIA/open-gpu-kernel-modules/releases/tag/620.85.02). When Omarchy offers a matching `linux-omarchy-nvidia-open` and `nvidia-utils` update containing the fix, run `omarchy update`, reboot, and check the loaded driver and RTD3 status again. Keep the runtime PM udev rule below so both the GPU and HDMI audio can suspend.
+NVIDIA shipped the fix in [620.85.02](https://github.com/NVIDIA/open-gpu-kernel-modules/releases/tag/620.85.02). Upgrade to 620.85.02 or newer through `omarchy update`, keep the kernel module and NVIDIA userspace packages on matching versions, and reboot. Check the loaded driver and Runtime D3 status before running the fallback. Affected versions include 615.78.08 and 620.73.04 on Linux 7.3, so downgrading between those two versions can retain the bug. Keep the runtime PM udev rule below so both the GPU and HDMI audio can suspend. [NVIDIA issue #1507](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1507)
 
 ### Temporary recovery on an affected boot
 
-Use this only if RTD3 worked on this hardware before the regression and your loaded driver still reports an affected status. Save your work, log out of the graphical session, and run from a text console with GPU workloads closed. The script temporarily unloads NVIDIA's DRM, modesetting, and CUDA modules, which disconnects displays driven by the NVIDIA GPU. A driver deadlock during unbind has been reported, so run this interactively. [Unbind report](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1507)
+Use the rebind fallback only if RTD3 worked on this hardware before the regression and Linux 7.3 still reports it as disabled or unsupported. Save your work, log out of the graphical session, and run from a text console with GPU workloads closed. The script temporarily unloads NVIDIA's DRM, modesetting, and CUDA modules, which disconnects displays driven by the NVIDIA GPU. A driver deadlock during unbind has been reported, so run this interactively. [Unbind report](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1507)
 
 ```bash
 git clone https://github.com/eyosyasgg/omarchy-power-draw-fix.git
 cd omarchy-power-draw-fix
-sudo ./recover-nvidia-rtd3.sh 0000:01:00.0
+sudo ./recover-nvidia-rtd3.sh
 ```
 
-The script stops `nvidia-powerd` if active, checks for open NVIDIA device handles, and rebinds the GPU. It restores the previously loaded modules and writes `auto` to the GPU and its NVIDIA HDMI audio function. Successful recovery reports `Enabled (fine-grained)` and `D3cold (suspended)` on the Victus. After RTD3 is enabled, the script leaves `nvidia-powerd` stopped for that boot. Restart it with `sudo systemctl start nvidia-powerd` when you need Dynamic Boost.
+Pass a PCI address such as `0000:01:00.0` if more than one NVIDIA GPU is bound. If RTD3 is already enabled, the helper checks that the GPU and NVIDIA HDMI audio function use automatic runtime power management and exits.
+
+For the fallback, it stops `nvidia-powerd` if active, checks for open NVIDIA device handles, and unloads the NVIDIA DRM, modesetting, and CUDA modules. It aborts before unbind if the core NVIDIA module still has references. It restores the previously loaded modules and the service’s original active state on completion or early failure. After a rebind, it enables automatic runtime power management and checks for `D3cold (suspended)`. If RTD3 is enabled but the GPU stays in D0, check for a client keeping the GPU awake after the service restart.
 
 This recovery applies to the current boot. On a fixed driver, RTD3 should initialize during boot with the setup below.
 
