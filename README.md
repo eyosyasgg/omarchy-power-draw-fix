@@ -7,6 +7,25 @@ Tested on an **HP Victus 15 (`Intel Core i5-12450H` + `NVIDIA GeForce GTX 1650 M
 
 ---
 
+## One-script setup
+
+On a fresh Omarchy installation with working Intel or AMD integrated graphics and an NVIDIA dGPU, run this from your desktop account:
+
+```bash
+git clone https://github.com/eyosyasgg/omarchy-power-draw-fix.git
+cd omarchy-power-draw-fix
+sudo ./setup-nvidia-0w.sh apply
+```
+
+The installer adds the managed iGPU block to Hyprland, the NVIDIA runtime power and hibernation options, and a Pacman hook that refreshes that configuration after relevant updates. If your Hyprland file changes, the script saves a backup beside it. Reboot after setup so the new session starts on the integrated GPU.
+
+```bash
+./setup-nvidia-0w.sh status
+./setup-nvidia-0w.sh watch
+```
+
+Use `sudo ./setup-nvidia-0w.sh revert` to remove the managed configuration, then reboot. Existing NVIDIA services and unrelated desktop files keep their current configuration. Disable any polling bar widget separately if it wakes the dGPU.
+
 ## Why Naive "Turn Off NVIDIA" Guides Fail on Omarchy & Hyprland
 
 Most Linux guides tell you to either blacklist `nvidia` modules or delete the PCIe device via `udev` (`ATTR{remove}="1"`). On modern hybrid laptops running Omarchy 4 and `systemd` hibernation, those approaches cause three major problems:
@@ -51,12 +70,10 @@ NVIDIA shipped the fix in [620.85.02](https://github.com/NVIDIA/open-gpu-kernel-
 Use the rebind fallback only if RTD3 worked on this hardware before the regression and Linux 7.3 still reports it as disabled or unsupported. Save your work, log out of the graphical session, and run from a text console with GPU workloads closed. The script temporarily unloads NVIDIA's DRM, modesetting, and CUDA modules, which disconnects displays driven by the NVIDIA GPU. A driver deadlock during unbind has been reported, so run this interactively. [Unbind report](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1507)
 
 ```bash
-git clone https://github.com/eyosyasgg/omarchy-power-draw-fix.git
-cd omarchy-power-draw-fix
-sudo ./recover-nvidia-rtd3.sh
+sudo ./setup-nvidia-0w.sh recover
 ```
 
-Pass a PCI address such as `0000:01:00.0` if more than one NVIDIA GPU is bound. If RTD3 is already enabled, the helper checks that the GPU and NVIDIA HDMI audio function use automatic runtime power management and exits.
+Run `sudo ./setup-nvidia-0w.sh recover 0000:01:00.0` with the GPU’s PCI address if more than one NVIDIA GPU is bound. After setup, you can also run `sudo /usr/local/bin/omarchy-nvidia-0w-ensure recover`. The update hook only refreshes configuration. A live rebind requires the explicit `recover` command. If RTD3 is already enabled, the helper checks that the GPU and NVIDIA HDMI audio function use automatic runtime power management and exits.
 
 For the fallback, it stops `nvidia-powerd` if active, checks for open NVIDIA device handles, and unloads the NVIDIA DRM, modesetting, and CUDA modules. It aborts before unbind if the core NVIDIA module still has references. It restores the previously loaded modules and the service’s original active state on completion or early failure. After a rebind, it enables automatic runtime power management and checks for `D3cold (suspended)`. If RTD3 is enabled but the GPU stays in D0, check for a client keeping the GPU awake after the service restart.
 
@@ -64,7 +81,7 @@ This recovery applies to the current boot. On a fixed driver, RTD3 should initia
 
 ---
 
-## Manual Step-by-Step Guide
+## Manual configuration reference
 
 ### Step 1: Verify Kernel Parameters for Fine-Grained RTD3
 
@@ -109,49 +126,11 @@ cat /sys/bus/pci/devices/0000:01:00.{0,1}/power/control
 
 ---
 
-### Step 3: Add the Fail-Safe iGPU Block to `~/.config/hypr/hyprland.lua`
+### Step 3: Select the iGPU for Hyprland
 
-#### Critical Technical Lessons for Omarchy 4 + Hyprland (`Aquamarine`)
-1. **Never pass unescaped `/dev/dri/by-path/pci-0000:00:02.0-card` to `AQ_DRM_DEVICES`:**
-   Aquamarine uses the colon (`:`) as a delimiter between multiple DRM devices. Because `pci-0000:00:02.0-card` contains two colons inside the PCI address, Aquamarine splits the path into `/dev/dri/by-path/pci-0000`, `00`, and `02.0-card`, fails to find any GPU, and crashes Hyprland on login with `what(): CBackend::create() failed!`.
-   **Solution:** Have Lua inspect `/sys/bus/pci/devices/0000:00:02.0/drm/` at startup and pass the colon-free `/dev/dri/cardX` path (`/dev/dri/card1` or `/dev/dri/card0`) to `AQ_DRM_DEVICES`.
-2. **Use a Self-Disarming Boot Guard (`~/.cache/igpu-mode-armed`):**
-   Because Btrfs root snapshots (`@`) do not roll back `/home` (`@home`), a bad edit in `~/.config/hypr/hyprland.lua` persists across snapshots. Wrapping the override in a guard file that is immediately deleted via `os.remove()` *before* `CBackend::create()` and only re-created via `o.exec_on_start()` *after* Hyprland finishes launching guarantees you can never be stuck in a login loop.
+The installer manages one marked block in `~/.config/hypr/hyprland.lua`. When `~/.config/hypr/igpu-only-enabled` exists, that block points Hyprland and session graphics defaults at the integrated GPU. Remove the marker file and start a new session to turn off the override without uninstalling the runtime power rules. A Pacman refresh respects that choice.
 
-Append the following block to the end of `~/.config/hypr/hyprland.lua`:
-
-```lua
--- >>> OMARCHY-IGPU-0W-BEGIN <<<
--- Fail-safe Intel iGPU-only mode (auto-disarms before CBackend::create if startup ever fails)
-local igpu_guard = (os.getenv("HOME") or "/home/eyos") .. "/.cache/igpu-mode-armed"
-local gf = io.open(igpu_guard, "r")
-if gf then
-  gf:close()
-  os.remove(igpu_guard)
-  o.exec_on_start("touch " .. o.shell_quote(igpu_guard))
-
-  for _, card in ipairs({ "card0", "card1", "card2" }) do
-    local cf = io.open("/sys/bus/pci/devices/0000:00:02.0/drm/" .. card .. "/dev", "r")
-    if cf then
-      cf:close()
-      hl.env("AQ_DRM_DEVICES", "/dev/dri/" .. card)
-      break
-    end
-  end
-
-  hl.env("LIBVA_DRIVER_NAME", "iHD")
-  hl.env("__GLX_VENDOR_LIBRARY_NAME", "mesa")
-  hl.env("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json")
-  hl.env("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/intel_icd.json")
-  hl.env("NVD_BACKEND", "")
-end
--- >>> OMARCHY-IGPU-0W-END <<<
-```
-
-Arm the guard before rebooting:
-```bash
-touch ~/.cache/igpu-mode-armed
-```
+Aquamarine separates multiple DRM devices with colons. The installer resolves the integrated GPU to a colon-free `/dev/dri/cardN` path at Hyprland startup, so PCI addresses inside `/dev/dri/by-path` are never passed directly to `AQ_DRM_DEVICES`.
 
 ---
 
